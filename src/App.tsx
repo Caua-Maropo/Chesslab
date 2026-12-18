@@ -3,6 +3,20 @@ import { Chess } from 'chess.js'
 import { Activity, ArrowLeft, ArrowRight, CloudDownload, FileUp, RotateCcw, Sparkles, Upload, WifiOff } from 'lucide-react'
 import { createEngine, type EngineInfo } from './engine'
 
+function uciLineToSan(fen: string, line: string): string[] {
+  const chess = new Chess(fen)
+  const san: string[] = []
+  for (const uci of line.trim().split(/\\s+/).filter(Boolean)) {
+    if (uci === '(none)' || uci === '0000') break
+    try {
+      const move = chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] })
+      if (!move) break
+      san.push(move.san)
+    } catch { break }
+  }
+  return san
+}
+
 type MoveRow = { san: string; uci: string; fen: string; color: 'w' | 'b' }
 type SavedGame = { id: string; title: string; pgn: string; importedAt: number }
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
@@ -37,7 +51,9 @@ function App() {
   const [engineStatus, setEngineStatus] = useState<'idle'|'loading'|'ready'|'error'>('idle')
   const [analysis, setAnalysis] = useState<EngineInfo | null>(null)
   const [bestMove, setBestMove] = useState('')
+  const [bestMoveSan, setBestMoveSan] = useState('')
   const [busy, setBusy] = useState(false)
+  const [analysisDepth, setAnalysisDepth] = useState(20)
   const [username, setUsername] = useState('Cauayaya')
   const [lichessStatus, setLichessStatus] = useState('')
   const [saved, setSaved] = useState<SavedGame[]>(() => {
@@ -57,19 +73,20 @@ function App() {
     const result = readGame(text)
     if (result.error) { setError(result.error); return }
     setPgn(text); setMoves(result.moves); setHeaders(result.headers); setCurrent(0)
-    setAnalysis(null); setBestMove(''); setError('')
+    setAnalysis(null); setBestMove(''); setBestMoveSan(''); setError('')
     const game: SavedGame = { id: crypto.randomUUID(), title: [result.headers.White, result.headers.Black].filter(Boolean).join(' × ') || `Partida ${new Date().toLocaleDateString('pt-BR')}`, pgn: text, importedAt: Date.now() }
     setSaved(old => [game, ...old.filter(g => g.pgn !== text)].slice(0, 30))
   }
 
   async function analysePosition() {
     if (!moves.length) { setError('Importe uma partida antes de analisar.'); return }
-    setBusy(true); setAnalysis(null); setBestMove('')
+    setBusy(true); setAnalysis(null); setBestMove(''); setBestMoveSan('')
     try {
       setEngineStatus('loading')
       if (!worker.current) worker.current = createEngine()
-      const result = await worker.current.analyse(fen, 13)
+      const result = await worker.current.analyse(fen, analysisDepth, info => setAnalysis(info))
       setEngineStatus('ready'); setAnalysis(result.info); setBestMove(result.bestMove)
+      setBestMoveSan(uciLineToSan(fen, result.bestMove)[0] || result.bestMove)
     } catch {
       setEngineStatus('error'); setError('Não foi possível iniciar o Stockfish. Tente recarregar o aplicativo.')
     } finally { setBusy(false) }
@@ -99,6 +116,7 @@ function App() {
   }
   const turn = position.turn() === 'w' ? 'Brancas' : 'Pretas'
   const evalText = analysis?.mate !== undefined ? `#${analysis.mate}` : analysis?.score !== undefined ? `${analysis.score > 0 ? '+' : ''}${analysis.score.toFixed(2)}` : '—'
+  const principalVariation = analysis?.pv?.length ? uciLineToSan(fen, analysis.pv).join(' ') : ''
 
   return <main className="app-shell">
     <header className="topbar">
@@ -149,9 +167,11 @@ function App() {
       <aside className="side-column">
         <div className="panel analysis-panel">
           <div className="panel-heading"><div className="panel-icon"><Activity size={18}/></div><div><h2>Análise do motor</h2><p>Stockfish · execução local</p></div></div>
-          <div className="eval-card"><span>AVALIAÇÃO</span><strong>{evalText}</strong><small>{analysis?.depth ? `Profundidade ${analysis.depth}` : 'Aguardando análise'}</small></div>
+          <div className="eval-card"><span>AVALIAÇÃO · PERSPECTIVA DAS BRANCAS</span><strong>{evalText}</strong><small>{analysis?.depth ? `Profundidade ${analysis.depth}` : 'Aguardando análise'}</small></div>
+          <div className="analysis-options"><label htmlFor="analysis-depth">PROFUNDIDADE</label><select id="analysis-depth" value={analysisDepth} disabled={busy} onChange={e => setAnalysisDepth(Number(e.target.value))}><option value={13}>Rápida · 13</option><option value={18}>Padrão · 18</option><option value={20}>Profunda · 20</option><option value={22}>Muito profunda · 22</option><option value={25}>Máxima · 25</option></select></div>
           <button className="primary-btn full-btn" disabled={!moves.length || busy} onClick={analysePosition}>{busy ? <><span className="spinner"/> Analisando…</> : <><Sparkles size={16}/> Analisar posição atual</>}</button>
-          <div className="best-move"><span>MELHOR LANCE</span><strong>{bestMove || '—'}</strong><small>{analysis?.pv?.slice(0,5).join(' ') || 'A linha principal aparecerá aqui.'}</small></div>
+          {busy && <div className="analysis-progress"><div><span>Progresso da busca</span><strong>{analysis?.depth ? `Profundidade ${analysis.depth}` : 'Inicializando…'}</strong></div><div className="progress-track"><i style={{width:`${Math.min(100,((analysis?.depth || 0)/analysisDepth)*100)}%`}}/></div></div>}
+          <div className="best-move"><span>MELHOR LANCE</span><strong>{bestMoveSan || (busy ? 'Calculando…' : '—')}</strong><small>{principalVariation || 'A linha principal aparecerá aqui em notação algébrica.'}</small><small className="uci-line">{bestMove ? `UCI: ${bestMove}` : ''}</small></div>
           <div className="engine-foot"><span className={`engine-dot ${engineStatus}`}/>{engineStatus === 'ready' ? 'Motor pronto' : engineStatus === 'loading' ? 'Inicializando motor…' : engineStatus === 'error' ? 'Falha no motor' : 'Motor ainda não iniciado'}</div>
         </div>
         <div className="panel moves-panel"><div className="panel-heading"><div><h2>Lista de lances</h2><p>{moves.length ? `${moves.length-1} lances importados` : 'Importe uma partida para começar'}</p></div></div>
