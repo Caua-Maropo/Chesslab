@@ -6,7 +6,7 @@ import { createEngine, type EngineInfo } from './engine'
 function uciLineToSan(fen: string, line: string): string[] {
   const chess = new Chess(fen)
   const san: string[] = []
-  for (const uci of line.trim().split(/\\s+/).filter(Boolean)) {
+  for (const uci of line.trim().split(/\s+/).filter(Boolean)) {
     if (uci === '(none)' || uci === '0000') break
     try {
       const move = chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] })
