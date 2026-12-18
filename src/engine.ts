@@ -10,6 +10,7 @@ export function createEngine() {
   let progressCallback: ((info: EngineInfo) => void) | undefined
   let latest: EngineInfo = {}
   let readyDone = false
+  let rootIsWhite = true
   let timeout: ReturnType<typeof setTimeout> | undefined
 
   worker.onmessage = (event: MessageEvent<string>) => {
@@ -22,8 +23,8 @@ export function createEngine() {
       const mate = line.match(/\bscore mate (-?\d+)/)
       const pv = line.match(/\bpv (.+)$/)
       if (depth) latest.depth = Number(depth[1])
-      if (cp) { latest.score = Number(cp[1]) / 100; delete latest.mate }
-      if (mate) { latest.mate = Number(mate[1]); delete latest.score }
+      if (cp) { latest.score = (Number(cp[1]) / 100) * (rootIsWhite ? 1 : -1); delete latest.mate }
+      if (mate) { latest.mate = Number(mate[1]) * (rootIsWhite ? 1 : -1); delete latest.score }
       if (pv) latest.pv = pv[1].trim().split(/\s+/)
       progressCallback?.({ ...latest })
     } else if (line.startsWith('bestmove ')) {
@@ -44,6 +45,7 @@ export function createEngine() {
       if (!readyDone) await ready
       if (timeout) clearTimeout(timeout)
       latest = {}; progressCallback = onProgress
+      rootIsWhite = fen.split(' ')[1] !== 'b'
       const result = new Promise<EngineResult>((resolve, reject) => {
         searchResolve = resolve; searchReject = reject
         timeout = setTimeout(() => {
