@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Chess } from 'chess.js'
 import { Activity, ArrowLeft, ArrowRight, CloudDownload, FileUp, RotateCcw, Sparkles, Upload, WifiOff } from 'lucide-react'
 import { createEngine, type EngineInfo } from './engine'
+import { createGameReview, reviewMove, REVIEW_TAG_LABELS, type GameReview, type ReviewPosition } from './review'
 
 function uciLineToSan(fen: string, line: string): string[] {
   const chess = new Chess(fen)
@@ -18,7 +19,7 @@ function uciLineToSan(fen: string, line: string): string[] {
 }
 
 type MoveRow = { san: string; uci: string; fen: string; color: 'w' | 'b' }
-type SavedGame = { id: string; title: string; pgn: string; importedAt: number }
+type SavedGame = { id: string; title: string; pgn: string; importedAt: number; review?: GameReview }
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
 const pieces: Record<string, string> = { K:'♔', Q:'♕', R:'♖', B:'♗', N:'♘', P:'♙', k:'♚', q:'♛', r:'♜', b:'♝', n:'♞', p:'♟' }
 const files = 'abcdefgh'
@@ -54,6 +55,12 @@ function App() {
   const [bestMoveSan, setBestMoveSan] = useState('')
   const [busy, setBusy] = useState(false)
   const [analysisDepth, setAnalysisDepth] = useState(20)
+  const [reviewDepth, setReviewDepth] = useState(10)
+  const [fullReview, setFullReview] = useState<GameReview | null>(null)
+  const [reviewBusy, setReviewBusy] = useState(false)
+  const [reviewProgress, setReviewProgress] = useState({ done: 0, total: 0, depth: 0 })
+  const [reviewError, setReviewError] = useState('')
+  const reviewCancelled = useRef(false)
   const [username, setUsername] = useState('Cauayaya')
   const [lichessStatus, setLichessStatus] = useState('')
   const [saved, setSaved] = useState<SavedGame[]>(() => {
@@ -66,7 +73,7 @@ function App() {
   const board = position.board()
   const gameTitle = [headers.White, headers.Black].filter(Boolean).join(' × ') || 'Partida importada'
 
-  useEffect(() => { localStorage.setItem('chesslab.games', JSON.stringify(saved)) }, [saved])
+  useEffect(() => { try { localStorage.setItem('chesslab.games', JSON.stringify(saved)) } catch { setError('O armazenamento local está cheio. Exporte ou remova algumas partidas para liberar espaço.') } }, [saved])
   useEffect(() => () => worker.current?.terminate(), [])
 
   function importPgn(text: string) {
@@ -74,8 +81,11 @@ function App() {
     if (result.error) { setError(result.error); return }
     setPgn(text); setMoves(result.moves); setHeaders(result.headers); setCurrent(0)
     setAnalysis(null); setBestMove(''); setBestMoveSan(''); setError('')
-    const game: SavedGame = { id: crypto.randomUUID(), title: [result.headers.White, result.headers.Black].filter(Boolean).join(' × ') || `Partida ${new Date().toLocaleDateString('pt-BR')}`, pgn: text, importedAt: Date.now() }
-    setSaved(old => [game, ...old.filter(g => g.pgn !== text)].slice(0, 30))
+    const previous = saved.find(g => g.pgn === text)
+    const game: SavedGame = { id: previous?.id || crypto.randomUUID(), title: [result.headers.White, result.headers.Black].filter(Boolean).join(' × ') || `Partida ${new Date().toLocaleDateString('pt-BR')}`, pgn: text, importedAt: Date.now(), review: previous?.review }
+    setSaved(old => [game, ...old.filter(g => g.pgn !== text)])
+    setFullReview(previous?.review || null)
+    setReviewError('')
   }
 
   async function analysePosition() {
@@ -90,6 +100,49 @@ function App() {
     } catch {
       setEngineStatus('error'); setError('Não foi possível iniciar o Stockfish. Tente recarregar o aplicativo.')
     } finally { setBusy(false) }
+  }
+
+  async function analyseFullGame() {
+    if (moves.length < 2) { setReviewError('Importe uma partida com lances antes de iniciar a revisão.'); return }
+    reviewCancelled.current = false
+    setReviewBusy(true); setReviewError(''); setFullReview(null)
+    setReviewProgress({ done: 0, total: moves.length, depth: 0 })
+    setEngineStatus('loading')
+    try {
+      if (!worker.current) worker.current = createEngine()
+      const positions: ReviewPosition[] = []
+      for (let index = 0; index < moves.length; index += 1) {
+        if (reviewCancelled.current) return
+        const result = await worker.current.analyse(moves[index].fen, reviewDepth, info => {
+          setReviewProgress({ done: index, total: moves.length, depth: info.depth || 0 })
+        })
+        positions.push({ ...result.info, bestMove: result.bestMove })
+        setReviewProgress({ done: index + 1, total: moves.length, depth: result.info.depth || reviewDepth })
+      }
+      if (reviewCancelled.current) return
+      const reviewedMoves = moves.slice(1).map((move, index) => {
+        const before = positions[index]
+        const after = positions[index + 1]
+        const bestMoveSan = uciLineToSan(moves[index].fen, before.bestMove)[0] || before.bestMove
+        return reviewMove(move, before, after, bestMoveSan, index + 1)
+      })
+      const review = createGameReview(reviewedMoves, reviewDepth)
+      setFullReview(review)
+      setSaved(old => old.map(game => game.pgn === pgn ? { ...game, review } : game))
+      setEngineStatus('ready')
+    } catch (e) {
+      if (!reviewCancelled.current) {
+        setReviewError(e instanceof Error ? e.message : 'Não foi possível concluir a revisão completa.')
+        setEngineStatus('error')
+      }
+    } finally {
+      setReviewBusy(false)
+    }
+  }
+
+  function stopFullReview() {
+    reviewCancelled.current = true
+    worker.current?.stop()
   }
 
   async function importLichess() {
@@ -117,6 +170,24 @@ function App() {
   const turn = position.turn() === 'w' ? 'Brancas' : 'Pretas'
   const evalText = analysis?.mate !== undefined ? `#${analysis.mate}` : analysis?.score !== undefined ? `${analysis.score > 0 ? '+' : ''}${analysis.score.toFixed(2)}` : '—'
   const principalVariation = analysis?.pv?.length ? uciLineToSan(fen, analysis.pv).join(' ') : ''
+  const aggregateStats = useMemo(() => {
+    const reviews = saved.map(game => game.review).filter((review): review is GameReview => Boolean(review))
+    const allMoves = reviews.flatMap(review => review.moves)
+    const averageFor = (color: 'w' | 'b') => {
+      const selected = allMoves.filter(move => move.color === color)
+      return selected.length ? Math.round(selected.reduce((sum, move) => sum + move.lossCp, 0) / selected.length) : 0
+    }
+    return {
+      games: reviews.length,
+      moveCount: allMoves.length,
+      averageLoss: allMoves.length ? Math.round(allMoves.reduce((sum, move) => sum + move.lossCp, 0) / allMoves.length) : 0,
+      blunders: allMoves.filter(move => move.tag === 'blunder').length,
+      mistakes: allMoves.filter(move => move.tag === 'mistake').length,
+      inaccuracies: allMoves.filter(move => move.tag === 'inaccuracy').length,
+      whiteAverageLoss: averageFor('w'),
+      blackAverageLoss: averageFor('b'),
+    }
+  }, [saved])
 
   return <main className="app-shell">
     <header className="topbar">
@@ -144,6 +215,7 @@ function App() {
       </div>
     </section>
     {error && <div className="error-banner">{error}<button onClick={() => setError('')}>×</button></div>}
+    {aggregateStats.games > 0 && <section className="panel advanced-stats-panel"><div className="panel-heading"><div className="panel-icon"><Activity size={18}/></div><div><h2>Estatísticas avançadas</h2><p>Consolidado das partidas revisadas neste dispositivo</p></div></div><div className="advanced-stats-grid"><div><span>Partidas revisadas</span><strong>{aggregateStats.games}</strong></div><div><span>Lances avaliados</span><strong>{aggregateStats.moveCount}</strong></div><div><span>Perda média</span><strong>{aggregateStats.averageLoss} <small>cp</small></strong></div><div><span>Blunders</span><strong>{aggregateStats.blunders}</strong></div><div><span>Erros</span><strong>{aggregateStats.mistakes}</strong></div><div><span>Imprecisões</span><strong>{aggregateStats.inaccuracies}</strong></div></div><div className="color-stats"><span>Perda média das Brancas: <strong>{aggregateStats.whiteAverageLoss} cp</strong></span><span>Perda média das Pretas: <strong>{aggregateStats.blackAverageLoss} cp</strong></span></div><p className="stats-disclaimer">As métricas são estimativas do Stockfish na profundidade escolhida; não representam uma porcentagem oficial de precisão.</p></section>}
     <section className="workspace">
       <div className="board-panel panel">
         <div className="board-head"><div><p className="eyebrow">TABULEIRO</p><h2>{gameTitle}</h2></div><span className="turn-pill">{turn} jogam</span></div>
@@ -169,7 +241,7 @@ function App() {
           <div className="panel-heading"><div className="panel-icon"><Activity size={18}/></div><div><h2>Análise do motor</h2><p>Stockfish · execução local</p></div></div>
           <div className="eval-card"><span>AVALIAÇÃO · PERSPECTIVA DAS BRANCAS</span><strong>{evalText}</strong><small>{analysis?.depth ? `Profundidade ${analysis.depth}` : 'Aguardando análise'}</small></div>
           <div className="analysis-options"><label htmlFor="analysis-depth">PROFUNDIDADE</label><select id="analysis-depth" value={analysisDepth} disabled={busy} onChange={e => setAnalysisDepth(Number(e.target.value))}><option value={13}>Rápida · 13</option><option value={18}>Padrão · 18</option><option value={20}>Profunda · 20</option><option value={22}>Muito profunda · 22</option><option value={25}>Máxima · 25</option></select></div>
-          <button className="primary-btn full-btn" disabled={!moves.length || busy} onClick={analysePosition}>{busy ? <><span className="spinner"/> Analisando…</> : <><Sparkles size={16}/> Analisar posição atual</>}</button>
+          <button className="primary-btn full-btn" disabled={!moves.length || busy || reviewBusy} onClick={analysePosition}>{busy ? <><span className="spinner"/> Analisando…</> : <><Sparkles size={16}/> Analisar posição atual</>}</button>
           {busy && <div className="analysis-progress"><div><span>Progresso da busca</span><strong>{analysis?.depth ? `Profundidade ${analysis.depth}` : 'Inicializando…'}</strong></div><div className="progress-track"><i style={{width:`${Math.min(100,((analysis?.depth || 0)/analysisDepth)*100)}%`}}/></div></div>}
           <div className="best-move"><span>MELHOR LANCE</span><strong>{bestMoveSan || (busy ? 'Calculando…' : '—')}</strong><small>{principalVariation || 'A linha principal aparecerá aqui em notação algébrica.'}</small><small className="uci-line">{bestMove ? `UCI: ${bestMove}` : ''}</small></div>
           <div className="engine-foot"><span className={`engine-dot ${engineStatus}`}/>{engineStatus === 'ready' ? 'Motor pronto' : engineStatus === 'loading' ? 'Inicializando motor…' : engineStatus === 'error' ? 'Falha no motor' : 'Motor ainda não iniciado'}</div>
@@ -179,8 +251,9 @@ function App() {
         </div>
       </aside>
     </section>
+    {moves.length > 1 && <section className="panel full-review-panel"><div className="panel-heading"><div className="panel-icon"><Activity size={18}/></div><div><h2>Revisão completa da partida</h2><p>Stockfish · avaliação lance a lance · armazenamento local</p></div></div><div className="review-toolbar"><label htmlFor="review-depth">PROFUNDIDADE DA REVISÃO</label><select id="review-depth" value={reviewDepth} disabled={reviewBusy} onChange={e => setReviewDepth(Number(e.target.value))}><option value={8}>Rápida · 8</option><option value={10}>Padrão · 10</option><option value={12}>Detalhada · 12</option><option value={14}>Profunda · 14</option></select>{reviewBusy ? <button className="secondary-btn" onClick={stopFullReview}>Interromper revisão</button> : <button className="primary-btn" onClick={analyseFullGame}>Revisar partida inteira</button>}</div>{reviewBusy && <div className="review-progress"><div><span>Avaliando posição {reviewProgress.done} de {reviewProgress.total}</span><strong>{reviewProgress.depth ? `Profundidade ${reviewProgress.depth}` : 'Iniciando Stockfish…'}</strong></div><div className="progress-track"><i style={{width:`${reviewProgress.total ? (reviewProgress.done / reviewProgress.total) * 100 : 0}%`}}/></div></div>}{reviewError && <p className="review-error">{reviewError}</p>}{fullReview && <><div className="review-summary-grid"><div><span>Perda média</span><strong>{fullReview.stats.averageLossCp} <small>cp</small></strong></div><div><span>Melhores lances</span><strong>{fullReview.stats.best}</strong></div><div><span>Imprecisões</span><strong>{fullReview.stats.inaccuracies}</strong></div><div><span>Erros</span><strong>{fullReview.stats.mistakes}</strong></div><div><span>Blunders</span><strong>{fullReview.stats.blunders}</strong></div></div><div className="review-move-list">{fullReview.moves.map(move => <article className="review-move" key={move.ply}><div className="review-move-head"><span>{move.moveNumber}{move.color === 'w' ? '.' : '…'} {move.color === 'w' ? 'Brancas' : 'Pretas'}</span><strong>{move.san}</strong><span className={`review-tag ${move.tag}`}>{REVIEW_TAG_LABELS[move.tag]}</span><b>{move.lossCp} cp</b></div><p>{move.explanation}</p></article>)}</div><p className="stats-disclaimer">Revisão concluída na profundidade {fullReview.depth}. As classificações são estimativas e podem variar conforme a profundidade e o tempo de cálculo.</p></>}</section>}
     <section className="panel history-panel"><div className="panel-heading"><div><h2>Seu histórico local</h2><p>{saved.length} partida(s) salvas neste dispositivo</p></div></div>
-      {saved.length ? <div className="saved-list">{saved.map(game => <button key={game.id} className="saved-game" onClick={()=>loadSaved(game)}><span className="saved-icon">♟</span><span><strong>{game.title}</strong><small>{new Date(game.importedAt).toLocaleString('pt-BR')}</small></span><ArrowRight size={16}/></button>)}</div> : <div className="empty-state">Quando você importar sua primeira partida, ela aparecerá aqui.</div>}
+      {saved.length ? <div className="saved-list">{saved.map(game => <button key={game.id} className="saved-game" onClick={()=>loadSaved(game)}><span className="saved-icon">♟</span><span><strong>{game.title}</strong><small>{new Date(game.importedAt).toLocaleString('pt-BR')}{game.review ? ' · Revisada' : ''}</small></span><ArrowRight size={16}/></button>)}</div> : <div className="empty-state">Quando você importar sua primeira partida, ela aparecerá aqui.</div>}
     </section>
     <footer>CHESSLAB <span>·</span> FEITO PARA ESTUDAR, ENTENDER E EVOLUIR</footer>
   </main>
