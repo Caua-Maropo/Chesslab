@@ -143,6 +143,8 @@ function App() {
   function stopFullReview() {
     reviewCancelled.current = true
     worker.current?.stop()
+    setReviewError('Revisão interrompida pelo usuário.')
+    setEngineStatus('ready')
   }
 
   async function importLichess() {
