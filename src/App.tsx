@@ -171,7 +171,7 @@ function App() {
   }
   const turn = position.turn() === 'w' ? 'Brancas' : 'Pretas'
   const evalText = analysis?.mate !== undefined ? `#${analysis.mate}` : analysis?.score !== undefined ? `${analysis.score > 0 ? '+' : ''}${analysis.score.toFixed(2)}` : '—'
-  const principalVariation = analysis?.pv?.length ? uciLineToSan(fen, analysis.pv).join(' ') : ''
+  const principalVariation = analysis?.pv?.length ? uciLineToSan(fen, analysis.pv.join(' ')).join(' ') : ''
   const aggregateStats = useMemo(() => {
     const reviews = saved.map(game => game.review).filter((review): review is GameReview => Boolean(review))
     const allMoves = reviews.flatMap(review => review.moves)
